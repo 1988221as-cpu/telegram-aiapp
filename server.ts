@@ -24117,6 +24117,7 @@ export async function fetchWithSystemProxySupport(
   pinnedOverride?: { address: string; family: 4 | 6 },
   socksConnectImpl: typeof SocksClient.createConnection = SocksClient.createConnection
 ): Promise<globalThis.Response> {
+  const deadlineMs = Date.now() + timeoutMs;
   const parsedUrl = new URL(urlStr);
   const rawHost = parsedUrl.hostname.trim();
   const cleanHost = rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost;
@@ -24221,7 +24222,10 @@ export async function fetchWithSystemProxySupport(
     }
   } catch (tunnelErr) {
     if (usingAutoProxy) {
-      return await runFetchWithCombinedTimeout(urlStr, options, timeoutMs);
+      const remainingMs = deadlineMs - Date.now();
+      if (remainingMs >= 1500 && !options.signal?.aborted) {
+        return await runFetchWithCombinedTimeout(urlStr, options, Math.min(timeoutMs, remainingMs));
+      }
     }
     throw tunnelErr;
   }
@@ -24251,7 +24255,7 @@ export async function fetchWithSystemProxySupport(
   }
   reqHeaders['Connection'] = 'close';
 
-  return await new Promise<globalThis.Response>((resolve, reject) => {
+  const runProxiedRequest = () => new Promise<globalThis.Response>((resolve, reject) => {
     let settled = false;
     let activeSocket: net.Socket | tls.TLSSocket = rawSocket;
     let reqTimer: NodeJS.Timeout | null = null;
@@ -24286,11 +24290,12 @@ export async function fetchWithSystemProxySupport(
       signal.addEventListener('abort', onAbort, { once: true });
     }
 
+    const reqBudgetMs = Math.max(1000, deadlineMs - Date.now());
     reqTimer = setTimeout(() => {
       const tErr: any = new Error(`Request timeout (${timeoutMs}ms)`);
       tErr.name = 'TimeoutError';
       finishErr(tErr);
-    }, timeoutMs);
+    }, reqBudgetMs);
 
     const mod = isHttps ? https : http;
     const tlsServername = net.isIP(cleanHost) ? undefined : cleanHost;
@@ -24365,6 +24370,18 @@ export async function fetchWithSystemProxySupport(
     }
     req.end();
   });
+
+  try {
+    return await runProxiedRequest();
+  } catch (proxyReqErr) {
+    if (usingAutoProxy && !options.signal?.aborted) {
+      const remainingMs = deadlineMs - Date.now();
+      if (remainingMs >= 1500) {
+        return await runFetchWithCombinedTimeout(urlStr, options, Math.min(timeoutMs, remainingMs));
+      }
+    }
+    throw proxyReqErr;
+  }
 }
 
 export async function fetchCloudAuthorizedTelegramCredentials(
@@ -36105,6 +36122,7 @@ export async function syncTelegramUserChatMessages(
   explicitUserId?: string,
   options?: {
     offsetId?: number;
+    addOffset?: number;
     search?: string;
     throwOnError?: boolean;
     filter?: Api.TypeMessagesFilter;
@@ -36125,6 +36143,9 @@ export async function syncTelegramUserChatMessages(
     const iterParams: any = { limit };
     if (options?.offsetId && Number.isInteger(options.offsetId) && options.offsetId > 0) {
       iterParams.offsetId = options.offsetId;
+    }
+    if (typeof options?.addOffset === 'number' && Number.isInteger(options.addOffset)) {
+      iterParams.addOffset = options.addOffset;
     }
     if (options?.search && options.search.trim()) {
       iterParams.search = options.search.trim();
@@ -36346,7 +36367,11 @@ export async function syncTelegramUserChatMessages(
       );
     }
 
-    return synced.sort((a, b) => a.createdAt - b.createdAt);
+    return synced.sort(
+      (a, b) =>
+        a.createdAt - b.createdAt ||
+        (a.telegramMessageId || 0) - (b.telegramMessageId || 0)
+    );
   } catch (err: any) {
     if (isTelegramSessionExpiredError(err) || options?.throwOnError) {
       throw err;
@@ -36359,7 +36384,7 @@ export async function syncTelegramUserChatMessages(
 export async function querySqlitePaginatedMessagesFallback(
   chatId: string,
   accountId: string | undefined,
-  options?: { limit?: number; offsetId?: number; beforeCreatedAt?: number; search?: string }
+  options?: { limit?: number; offsetId?: number; aroundId?: number; beforeCreatedAt?: number; search?: string }
 ): Promise<{ messages: UnifiedChatMessage[]; hasMore: boolean }> {
   const safeLimit = Math.min(Math.max(Number(options?.limit) || 30, 1), 100);
   const altChatId = chatId.startsWith('tg_') ? chatId.replace(/^tg_/, '') : `tg_${chatId}`;
@@ -36385,24 +36410,15 @@ export async function querySqlitePaginatedMessagesFallback(
   ];
   const args: any[] = [...chatIdCandidates, ...(effectiveAcc ? accVariants : [])];
 
-  if (options?.offsetId && Number.isInteger(options.offsetId) && options.offsetId > 0) {
-    conditions.push('telegram_message_id IS NOT NULL AND telegram_message_id > 0 AND telegram_message_id < ?');
-    args.push(options.offsetId);
-  }
-  if (options?.beforeCreatedAt && Number.isFinite(options.beforeCreatedAt) && options.beforeCreatedAt > 0) {
-    conditions.push('created_at < ?');
-    args.push(Math.floor(options.beforeCreatedAt));
-  }
-  if (options?.search && options.search.trim()) {
-    const likePattern = `%${options.search.trim()}%`;
-    conditions.push('(text LIKE ? OR translated_text LIKE ? OR stt_text LIKE ? OR file_name LIKE ?)');
-    args.push(likePattern, likePattern, likePattern, likePattern);
-  }
+  const aroundId =
+    options?.aroundId && Number.isInteger(options.aroundId) && options.aroundId > 0
+      ? options.aroundId
+      : undefined;
 
-  args.push(safeLimit + 1);
-  const descRows = (await db
-    .prepare(
-      `SELECT
+  let hasMore = false;
+  let pageRows: any[] = [];
+
+  const selectColumnsSql = `SELECT
         id, chat_id as chatId, account_id as accountId, sender, sender_name as senderName,
         sender_id as senderId,
         text, translated_text as translatedText, is_audio as isAudio, audio_duration as audioDuration,
@@ -36418,15 +36434,60 @@ export async function querySqlitePaginatedMessagesFallback(
         forward_from as forwardFrom,
         reactions_json as reactionsJson,
         system_event_type as systemEventType
-      FROM messages
-      WHERE ${conditions.join(' AND ')}
-      ORDER BY COALESCE(telegram_message_id, 0) DESC, created_at DESC
-      LIMIT ?`
-    )
-    .all(...args)) as any[];
+      FROM messages`;
 
-  const hasMore = descRows.length > safeLimit;
-  const pageRows = (hasMore ? descRows.slice(0, safeLimit) : descRows).reverse();
+  if (aroundId) {
+    const halfAfter = Math.max(1, Math.floor(safeLimit / 2));
+    const halfBefore = Math.max(1, safeLimit - halfAfter);
+    const olderOrEqualRows = (await db
+      .prepare(
+        `${selectColumnsSql}
+         WHERE ${conditions.join(' AND ')}
+           AND telegram_message_id IS NOT NULL AND telegram_message_id > 0 AND telegram_message_id <= ?
+         ORDER BY telegram_message_id DESC, created_at DESC
+         LIMIT ?`
+      )
+      .all(...args, aroundId, halfBefore + 1)) as any[];
+    const newerRows = (await db
+      .prepare(
+        `${selectColumnsSql}
+         WHERE ${conditions.join(' AND ')}
+           AND telegram_message_id IS NOT NULL AND telegram_message_id > ?
+         ORDER BY telegram_message_id ASC, created_at ASC
+         LIMIT ?`
+      )
+      .all(...args, aroundId, halfAfter)) as any[];
+    hasMore = olderOrEqualRows.length > halfBefore;
+    const slicedOlder = (hasMore ? olderOrEqualRows.slice(0, halfBefore) : olderOrEqualRows).reverse();
+    pageRows = [...slicedOlder, ...newerRows];
+  } else {
+    if (options?.offsetId && Number.isInteger(options.offsetId) && options.offsetId > 0) {
+      conditions.push('telegram_message_id IS NOT NULL AND telegram_message_id > 0 AND telegram_message_id < ?');
+      args.push(options.offsetId);
+    }
+    if (options?.beforeCreatedAt && Number.isFinite(options.beforeCreatedAt) && options.beforeCreatedAt > 0) {
+      conditions.push('created_at < ?');
+      args.push(Math.floor(options.beforeCreatedAt));
+    }
+    if (options?.search && options.search.trim()) {
+      const likePattern = `%${options.search.trim()}%`;
+      conditions.push('(text LIKE ? OR translated_text LIKE ? OR stt_text LIKE ? OR file_name LIKE ?)');
+      args.push(likePattern, likePattern, likePattern, likePattern);
+    }
+
+    args.push(safeLimit + 1);
+    const descRows = (await db
+      .prepare(
+        `${selectColumnsSql}
+        WHERE ${conditions.join(' AND ')}
+        ORDER BY COALESCE(telegram_message_id, 0) DESC, created_at DESC
+        LIMIT ?`
+      )
+      .all(...args)) as any[];
+
+    hasMore = descRows.length > safeLimit;
+    pageRows = (hasMore ? descRows.slice(0, safeLimit) : descRows).reverse();
+  }
 
   const resignUrlIfNeeded = (rawUrl?: string, msgAcc?: string) => {
     if (!rawUrl || typeof rawUrl !== 'string') return rawUrl;
@@ -36501,7 +36562,11 @@ app.get('/api/telegram/user/messages/:chatId', requireTenantAuth, async (req: Re
   const limit = Math.min(Math.max(Number(req.query.limit) || 30, 1), 100);
   const rawOffsetId = req.query.offsetId ? Number(req.query.offsetId) : undefined;
   const offsetId = rawOffsetId && Number.isInteger(rawOffsetId) && rawOffsetId > 0 ? rawOffsetId : undefined;
+  const rawAroundId = req.query.aroundId ? Number(req.query.aroundId) : undefined;
+  const aroundId = rawAroundId && Number.isInteger(rawAroundId) && rawAroundId > 0 ? rawAroundId : undefined;
   const search = typeof req.query.search === 'string' ? req.query.search.trim() : undefined;
+  const effectiveOffsetId = aroundId ?? offsetId;
+  const effectiveAddOffset = aroundId ? -Math.max(1, Math.floor(limit / 2)) : undefined;
 
   try {
     connected = accountId
@@ -36515,9 +36580,10 @@ app.get('/api/telegram/user/messages/:chatId', requireTenantAuth, async (req: Re
       const localFallback = await querySqlitePaginatedMessagesFallback(chatId, accountId, {
         limit,
         offsetId,
+        aroundId,
         search,
       });
-      if (localFallback.messages.length > 0 || offsetId) {
+      if (localFallback.messages.length > 0 || effectiveOffsetId) {
         return res.json({
           ok: true,
           fromLocalFallback: true,
@@ -36537,7 +36603,7 @@ app.get('/api/telegram/user/messages/:chatId', requireTenantAuth, async (req: Re
       const localFallback = await querySqlitePaginatedMessagesFallback(
         chatId,
         accountId || `acc_tg_${connected.userId}`,
-        { limit, offsetId, search }
+        { limit, offsetId, aroundId, search }
       );
       if (localFallback.messages.length > 0) {
         return res.json({
@@ -36566,17 +36632,18 @@ app.get('/api/telegram/user/messages/:chatId', requireTenantAuth, async (req: Re
       rawCount: 0,
     };
     const messages = await syncTelegramUserChatMessages(connected.client, chatId, limit, connected.userId, {
-      offsetId,
+      offsetId: effectiveOffsetId,
+      addOffset: effectiveAddOffset,
       search,
       throwOnError: true,
       metaOut: syncMeta,
     });
 
-    if (offsetId && messages.length === 0) {
+    if (effectiveOffsetId && messages.length === 0) {
       const localOlder = await querySqlitePaginatedMessagesFallback(
         chatId,
         accountId || `acc_tg_${connected.userId}`,
-        { limit, offsetId, search }
+        { limit, offsetId, aroundId, search }
       );
       if (localOlder.messages.length > 0) {
         return res.json({
@@ -36589,7 +36656,7 @@ app.get('/api/telegram/user/messages/:chatId', requireTenantAuth, async (req: Re
     }
 
     let readOutboxMaxId: number | undefined;
-    if (!offsetId && !search) {
+    if (!effectiveOffsetId && !search) {
       try {
         const { inputPeer } = await resolveTelegramInputPeer(connected.client, chatId, connected.userId);
         const peerDialogs: any = await connected.client.invoke(
@@ -36639,7 +36706,7 @@ app.get('/api/telegram/user/messages/:chatId', requireTenantAuth, async (req: Re
       const localFallback = await querySqlitePaginatedMessagesFallback(
         chatId,
         accountId || (connected?.userId ? `acc_tg_${connected.userId}` : ''),
-        { limit, offsetId, search }
+        { limit, offsetId, aroundId, search }
       );
       if (localFallback.messages.length > 0) {
         return res.json({
@@ -40248,6 +40315,21 @@ export async function handleSystemResumeWakeup(source = 'power_resume'): Promise
   }
   lastSystemResumeAt = Date.now();
   const wakePromise = (async (): Promise<number> => {
+  const nowWake = Date.now();
+  if (lastCloudCredsError && !lastCloudCredsError.isAuthRejection) {
+    lastCloudCredsError = null;
+  }
+  for (const rt of telegramAccountRuntimeStates.values()) {
+    const activeFlood = getTelegramFloodCooldown(
+      { accountId: rt.accountId, userId: rt.userId || undefined, phone: rt.phone || undefined },
+      nowWake
+    );
+    if (!activeFlood) {
+      rt.retryCount = 0;
+      rt.nextRetryAt = 0;
+    }
+  }
+  const isDelayedWakeRetry = source.endsWith('_retry') || source === 'auto_system_proxy_changed';
   // Verify seemingly-connected clients whose socket may have gone half-open during OS sleep
   const uniqueConns = new Map<string, ConnectedTelegramUser>();
   for (const u of connectedUserClients.values()) {
@@ -40266,7 +40348,13 @@ export async function handleSystemResumeWakeup(source = 'power_resume'): Promise
         accountId: connAccountId,
       });
       const snap = getTelegramAccountConnectionSnapshot(conn, runtime, { now: Date.now() });
-      if (!snap.isConnected) return;
+      if (!snap.isConnected) {
+        if (isDelayedWakeRetry && (snap.isReconnecting || snap.isConnecting)) {
+          silenceGramJsSenderReconnect(conn.client);
+          syncAccountReconnectLifecycleMarkers(runtime, inspectGramJsClientState(conn.client), Date.now());
+        }
+        return;
+      }
       try {
         await scheduleTelegramRpc(connAccountId, 'P0', 'resume.getMe', () =>
           withTelegramTimeout(conn.client.getMe(), 5000, '唤醒后连接探活超时')
@@ -40363,13 +40451,14 @@ export async function handleSystemResumeWakeup(source = 'power_resume'): Promise
         );
         try {
           const senderAny = (conn.client as any)?._sender;
-          if (!sameProxyForNativeReconnect && senderAny) {
-            // Proxy changed while asleep: silence native reconnect (which reuses old proxy) so Watchdog rebuilds with new proxy
+          if ((!sameProxyForNativeReconnect || isDelayedWakeRetry) && senderAny) {
+            // Proxy changed while asleep or delayed wake retry: silence native reconnect so Watchdog rebuilds cleanly
             silenceGramJsSenderReconnect(conn.client);
           } else {
             senderAny?._connection?.disconnect?.();
             senderAny?.reconnect?.();
           }
+          syncAccountReconnectLifecycleMarkers(runtime, inspectGramJsClientState(conn.client), Date.now());
         } catch {}
         runtime.lastDisconnectedAt = Date.now();
         runtime.nextRetryAt = 0;
@@ -40449,11 +40538,19 @@ app.post('/api/internal/sync-system-proxy', (req: Request, res: Response) => {
   if (!isLoopback || secFetchSite === 'cross-site' || !isAllowedClientOrigin(req)) {
     return res.status(403).json({ ok: false, error: 'Forbidden' });
   }
+  const prevAutoProxy = cachedElectronAutoSystemProxy || '';
   if (typeof req.body?.autoSystemProxy === 'string') {
     const nextAutoProxy = req.body.autoSystemProxy.trim();
     cachedElectronAutoSystemProxy = nextAutoProxy || null;
     if (nextAutoProxy) process.env.HS_AUTO_SYSTEM_PROXY = nextAutoProxy;
     else delete process.env.HS_AUTO_SYSTEM_PROXY;
+    if (
+      nextAutoProxy !== prevAutoProxy &&
+      process.env.NODE_ENV !== 'test' &&
+      process.env.AIS_TEST_IMPORT !== 'true'
+    ) {
+      void handleSystemResumeWakeup('auto_system_proxy_changed').catch(() => {});
+    }
   }
   return res.json({ ok: true, autoSystemProxy: cachedElectronAutoSystemProxy || '' });
 });
@@ -40610,6 +40707,22 @@ export async function runTelegramConnectionWatchdogCycle(options?: {
       bypassBackoff: options?.bypassBackoff,
       now,
     });
+
+    const forceWakeRebuildOnStuckReconnect = Boolean(
+      options?.bypassBackoff &&
+        evaluation.action === 'wait_native' &&
+        (String(options?.reason || '').endsWith('_retry') ||
+          options?.reason === 'auto_system_proxy_changed' ||
+          evaluation.reconnectingDurationMs >= 15_000)
+    );
+    if (forceWakeRebuildOnStuckReconnect && conn?.client) {
+      silenceGramJsSenderReconnect(conn.client);
+      if (runtime.accountKey) {
+        confirmedZombieKeys.add(runtime.accountKey);
+        targetAccountKeys.push(runtime.accountKey);
+      }
+      continue;
+    }
 
     if (evaluation.action === 'healthy' || evaluation.action === 'wait_native' || evaluation.action === 'skip') {
       continue;

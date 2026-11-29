@@ -1736,10 +1736,25 @@ const ChatAreaActive: React.FC<ChatAreaProps & { chat: Chat }> = ({
   const sharedPhotoGalleryCacheRef = useRef<Record<string, Message[]>>({});
   const activeChatScopeKeyRef = useRef<string>('');
   activeChatScopeKeyRef.current = `${currentAccountId || 'default'}::${chat?.id || ''}`;
+  const [jumpedHistoryContext, setJumpedHistoryContext] = useState<{
+    scopeKey: string;
+    anchorTelegramMessageId?: number;
+    messages: Message[];
+    hasMoreOlder: boolean;
+    isLoadingOlder?: boolean;
+  } | null>(null);
+  const isViewingJumpedHistory = Boolean(
+    jumpedHistoryContext &&
+      jumpedHistoryContext.scopeKey === `${currentAccountId || 'default'}::${chat?.id || ''}`
+  );
+  const isViewingJumpedHistoryRef = useRef(false);
+  isViewingJumpedHistoryRef.current = isViewingJumpedHistory;
+  const pendingExitJumpedScrollRef = useRef<'auto' | 'smooth' | null>(null);
   const pendingJumpTargetRef = useRef<{
     scopeKey: string;
     msgId: string;
     telegramMessageId?: number;
+    useJumpedContext?: boolean;
   } | null>(null);
   type LightboxGalleryItem = {
     type: 'image' | 'video';
@@ -3468,18 +3483,31 @@ const ChatAreaActive: React.FC<ChatAreaProps & { chat: Chat }> = ({
 
   const focusWindowAroundIndex = useCallback((targetIdx: number, totalCount: number) => {
     if (totalCount <= DEFAULT_MSG_WINDOW) {
-      setMsgWindowState({ count: DEFAULT_MSG_WINDOW, tailHidden: 0 });
+      setMsgWindowState((prev) =>
+        prev.count === DEFAULT_MSG_WINDOW && prev.tailHidden === 0
+          ? prev
+          : { count: DEFAULT_MSG_WINDOW, tailHidden: 0 }
+      );
       return;
     }
     const sliceEnd = Math.min(totalCount, Math.max(DEFAULT_MSG_WINDOW, targetIdx + 80));
     const sliceStart = Math.max(0, sliceEnd - MAX_ACTIVE_MSG_WINDOW);
-    setMsgWindowState({
-      count: Math.max(DEFAULT_MSG_WINDOW, sliceEnd - sliceStart),
-      tailHidden: Math.max(0, totalCount - sliceEnd),
-    });
+    const nextCount = Math.max(DEFAULT_MSG_WINDOW, sliceEnd - sliceStart);
+    const nextTailHidden = Math.max(0, totalCount - sliceEnd);
+    setMsgWindowState((prev) =>
+      prev.count === nextCount && prev.tailHidden === nextTailHidden
+        ? prev
+        : { count: nextCount, tailHidden: nextTailHidden }
+    );
   }, []);
 
   const scrollToBottom = useCallback((behavior: 'auto' | 'smooth' = 'auto') => {
+    pendingJumpTargetRef.current = null;
+    suppressAutoScrollRef.current = false;
+    if (isViewingJumpedHistoryRef.current) {
+      pendingExitJumpedScrollRef.current = behavior;
+    }
+    setJumpedHistoryContext((prev) => (prev ? null : prev));
     setMsgWindowState((prev) =>
       prev.tailHidden === 0 && prev.count <= DEFAULT_MSG_WINDOW
         ? prev
@@ -3502,133 +3530,121 @@ const ChatAreaActive: React.FC<ChatAreaProps & { chat: Chat }> = ({
     messagesEndRef.current?.scrollIntoView({ behavior });
   }, []);
 
-  const handleJumpToMessage = (targetMsg: Message) => {
-    if (!targetMsg) return;
-    const matchedIdx = messages.findIndex(
-      (m) =>
-        m.id === targetMsg.id ||
-        (typeof targetMsg.telegramMessageId === 'number' &&
-          m.telegramMessageId === targetMsg.telegramMessageId)
+  const handleLoadAnchorOlderClick = useCallback(async () => {
+    if (!chat?.id) return;
+    const scopeKey = `${currentAccountId || 'default'}::${chat.id}`;
+    const ctx = jumpedHistoryContext;
+    if (!ctx || ctx.scopeKey !== scopeKey || ctx.isLoadingOlder || !ctx.hasMoreOlder) return;
+    const tgIds = ctx.messages
+      .map((m) => m.telegramMessageId)
+      .filter((id): id is number => typeof id === 'number' && id > 0);
+    if (tgIds.length === 0) return;
+    const minTgId = Math.min(...tgIds);
+    const anchorBefore = captureViewportAnchor();
+    const viewport = scrollViewportRef.current;
+    const prevHeight = anchorBefore?.prevHeight ?? viewport?.scrollHeight ?? 0;
+    const prevTop = anchorBefore?.prevTop ?? viewport?.scrollTop ?? 0;
+    suppressAutoScrollRef.current = true;
+    setJumpedHistoryContext((prev) =>
+      prev && prev.scopeKey === scopeKey ? { ...prev, isLoadingOlder: true } : prev
     );
-    const matched = matchedIdx >= 0 ? messages[matchedIdx] : targetMsg;
+    try {
+      const res = await fetchTelegramCloudMessagesApi(chat.id, currentAccountId, {
+        limit: 40,
+        offsetId: minTgId,
+      });
+      if (activeChatScopeKeyRef.current !== scopeKey) return;
+      if (!res.ok) {
+        showSyncNotice(`加载历史消息失败：${res.error || '请检查网络连接'}`);
+        return;
+      }
+      let addedCount = 0;
+      setJumpedHistoryContext((prev) => {
+        if (!prev || prev.scopeKey !== scopeKey) return prev;
+        const existingIds = new Set(prev.messages.map((m) => m.id));
+        const existingTgIds = new Set(
+          prev.messages
+            .map((m) => m.telegramMessageId)
+            .filter((id): id is number => typeof id === 'number' && id > 0)
+        );
+        const fresh = res.messages.filter(
+          (m) =>
+            m &&
+            m.id &&
+            !existingIds.has(m.id) &&
+            !(typeof m.telegramMessageId === 'number' && existingTgIds.has(m.telegramMessageId))
+        );
+        addedCount = fresh.length;
+        const merged = [...fresh, ...prev.messages].sort((a, b) => {
+          if (typeof a.telegramMessageId === 'number' && typeof b.telegramMessageId === 'number') {
+            return a.telegramMessageId - b.telegramMessageId;
+          }
+          return (a.createdAt || 0) - (b.createdAt || 0);
+        });
+        return {
+          ...prev,
+          messages: merged,
+          hasMoreOlder: res.hasMore,
+          isLoadingOlder: false,
+        };
+      });
+      if (addedCount > 0) {
+        pendingOlderAnchorRef.current = {
+          scopeKey,
+          msgId: anchorBefore?.msgId,
+          offsetTop: anchorBefore?.offsetTop ?? 0,
+          prevHeight,
+          prevTop,
+          appliedTailShift: false,
+        };
+      }
+    } finally {
+      setJumpedHistoryContext((prev) =>
+        prev && prev.scopeKey === scopeKey && prev.isLoadingOlder
+          ? { ...prev, isLoadingOlder: false }
+          : prev
+      );
+      if (!pendingOlderAnchorRef.current) {
+        suppressAutoScrollRef.current = false;
+      }
+    }
+  }, [chat?.id, currentAccountId, jumpedHistoryContext, captureViewportAnchor]);
+
+  const handleJumpToMessage = (targetMsg: Message) => {
+    if (!targetMsg || !chat?.id) return;
+    const targetScopeKey = `${currentAccountId || 'default'}::${chat.id}`;
+    const targetTgId =
+      typeof targetMsg.telegramMessageId === 'number' && targetMsg.telegramMessageId > 0
+        ? targetMsg.telegramMessageId
+        : undefined;
 
     if (isSearchingInChat || chatSearchQuery || cloudSearchResults !== null) {
       setIsSearchingInChat(false);
       setChatSearchQuery('');
       setCloudSearchResults(null);
     }
+
+    const matchedIdx = messages.findIndex(
+      (m) =>
+        m.id === targetMsg.id ||
+        (targetTgId !== undefined && m.telegramMessageId === targetTgId)
+    );
     if (matchedIdx >= 0) {
+      const matched = messages[matchedIdx];
+      if (jumpedHistoryContext) {
+        setJumpedHistoryContext(null);
+      }
+      suppressAutoScrollRef.current = true;
+      pendingJumpTargetRef.current = {
+        scopeKey: targetScopeKey,
+        msgId: matched.id,
+        telegramMessageId: matched.telegramMessageId ?? targetTgId,
+      };
       focusWindowAroundIndex(matchedIdx, messages.length);
-    }
-
-    const targetScopeKey = `${currentAccountId || 'default'}::${chat?.id || ''}`;
-    requestAnimationFrame(() => {
       requestAnimationFrame(() => {
-        const targetEl = scrollViewportRef.current?.querySelector(
-          `[data-msg-id="${CSS.escape(matched.id)}"]`
-        ) as HTMLElement | null;
-        if (targetEl) {
-          pendingJumpTargetRef.current = null;
-          isNearBottomRef.current = false;
-          suppressAutoScrollRef.current = true;
-          targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
-          setShowScrollToBottom(true);
-          setHighlightedMsgId(matched.id);
-          setTimeout(
-            () => setHighlightedMsgId((cur) => (cur === matched.id ? null : cur)),
-            2000
-          );
-          setTimeout(() => {
-            suppressAutoScrollRef.current = false;
-          }, 350);
-        } else if (
-          chat?.id?.startsWith('tg_') &&
-          currentAccountId !== 'acc_telegram_bot' &&
-          onLoadOlderMessages &&
-          typeof targetMsg.telegramMessageId === 'number' &&
-          targetMsg.telegramMessageId > 0 &&
-          !isLoadingOlder
-        ) {
-          pendingJumpTargetRef.current = {
-            scopeKey: targetScopeKey,
-            msgId: matched.id,
-            telegramMessageId: targetMsg.telegramMessageId,
-          };
-          void (async () => {
-            suppressAutoScrollRef.current = true;
-            setIsLoadingOlder(true);
-            showSyncNotice('正在定位更早的历史消息...', 2500);
-            try {
-              const tgIds = messages
-                .map((m) => m.telegramMessageId)
-                .filter((id): id is number => typeof id === 'number' && id > 0);
-              const minLoadedTgId = tgIds.length > 0 ? Math.min(...tgIds) : 0;
-              let cursor =
-                olderCursorOffsetId && minLoadedTgId > 0
-                  ? Math.min(olderCursorOffsetId, minLoadedTgId)
-                  : olderCursorOffsetId || minLoadedTgId;
-              for (let page = 0; page < 6; page += 1) {
-                if (
-                  activeChatScopeKeyRef.current !== targetScopeKey ||
-                  !pendingJumpTargetRef.current
-                ) {
-                  break;
-                }
-                const prevCursor = cursor;
-                const res = await onLoadOlderMessages(chat.id, cursor);
-                if (!res.ok) break;
-                if (res.nextOffsetId) {
-                  setOlderCursorOffsetId(res.nextOffsetId);
-                  cursor = res.nextOffsetId;
-                }
-                if (
-                  !res.hasMore ||
-                  !res.nextOffsetId ||
-                  (prevCursor > 0 && res.nextOffsetId >= prevCursor) ||
-                  res.nextOffsetId <= targetMsg.telegramMessageId!
-                ) {
-                  break;
-                }
-              }
-            } finally {
-              setIsLoadingOlder(false);
-              if (activeChatScopeKeyRef.current !== targetScopeKey) {
-                if (pendingJumpTargetRef.current?.scopeKey === targetScopeKey) {
-                  pendingJumpTargetRef.current = null;
-                }
-                suppressAutoScrollRef.current = false;
-              } else {
-                setTimeout(() => {
-                  if (pendingJumpTargetRef.current?.scopeKey === targetScopeKey) {
-                    pendingJumpTargetRef.current = null;
-                    suppressAutoScrollRef.current = false;
-                    showSyncNotice('该历史消息距离当前过远，可继续点击顶部“加载更早历史消息”', 3000);
-                  }
-                }, 220);
-              }
-            }
-          })();
-        } else {
-          showSyncNotice('该消息暂未加载到当前窗口，可点击顶部“加载更早历史消息”后重试', 3000);
-        }
-      });
-    });
-  };
-
-  useEffect(() => {
-    const pending = pendingJumpTargetRef.current;
-    const scopeKey = `${currentAccountId || 'default'}::${chat?.id || ''}`;
-    if (pending && pending.scopeKey === scopeKey) {
-      const matchedIdx = messages.findIndex(
-        (m) =>
-          m.id === pending.msgId ||
-          (typeof pending.telegramMessageId === 'number' &&
-            m.telegramMessageId === pending.telegramMessageId)
-      );
-      const matched = matchedIdx >= 0 ? messages[matchedIdx] : undefined;
-      if (matched) {
-        focusWindowAroundIndex(matchedIdx, messages.length);
         requestAnimationFrame(() => {
+          const pending = pendingJumpTargetRef.current;
+          if (!pending || pending.scopeKey !== targetScopeKey || pending.useJumpedContext) return;
           const targetEl = scrollViewportRef.current?.querySelector(
             `[data-msg-id="${CSS.escape(matched.id)}"]`
           ) as HTMLElement | null;
@@ -3644,8 +3660,211 @@ const ChatAreaActive: React.FC<ChatAreaProps & { chat: Chat }> = ({
             );
             setTimeout(() => {
               suppressAutoScrollRef.current = false;
-            }, 350);
+            }, 450);
           }
+        });
+      });
+      return;
+    }
+
+    // Check if target is already inside current jumpedHistoryContext
+    if (jumpedHistoryContext && jumpedHistoryContext.scopeKey === targetScopeKey) {
+      const matchedAnchor = jumpedHistoryContext.messages.find(
+        (m) =>
+          m.id === targetMsg.id ||
+          (targetTgId !== undefined && m.telegramMessageId === targetTgId)
+      );
+      if (matchedAnchor) {
+        suppressAutoScrollRef.current = true;
+        pendingJumpTargetRef.current = {
+          scopeKey: targetScopeKey,
+          msgId: matchedAnchor.id,
+          telegramMessageId: matchedAnchor.telegramMessageId ?? targetTgId,
+          useJumpedContext: true,
+        };
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            const pending = pendingJumpTargetRef.current;
+            if (!pending || pending.scopeKey !== targetScopeKey) return;
+            const targetEl = scrollViewportRef.current?.querySelector(
+              `[data-msg-id="${CSS.escape(matchedAnchor.id)}"]`
+            ) as HTMLElement | null;
+            if (targetEl) {
+              pendingJumpTargetRef.current = null;
+              isNearBottomRef.current = false;
+              targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+              setShowScrollToBottom(true);
+              setHighlightedMsgId(matchedAnchor.id);
+              setTimeout(
+                () => setHighlightedMsgId((cur) => (cur === matchedAnchor.id ? null : cur)),
+                2000
+              );
+              setTimeout(() => {
+                suppressAutoScrollRef.current = false;
+              }, 450);
+            }
+          });
+        });
+        return;
+      }
+    }
+
+    if (
+      chat.id.startsWith('tg_') &&
+      currentAccountId !== 'acc_telegram_bot' &&
+      targetTgId !== undefined &&
+      !isLoadingOlder
+    ) {
+      pendingJumpTargetRef.current = {
+        scopeKey: targetScopeKey,
+        msgId: targetMsg.id,
+        telegramMessageId: targetTgId,
+      };
+      void (async () => {
+        suppressAutoScrollRef.current = true;
+        setIsLoadingOlder(true);
+        showSyncNotice('正在定位该历史消息...', 2500);
+        let foundViaPagination = false;
+        try {
+          const tgIds = messages
+            .map((m) => m.telegramMessageId)
+            .filter((id): id is number => typeof id === 'number' && id > 0);
+          const minLoadedTgId = tgIds.length > 0 ? Math.min(...tgIds) : 0;
+          let cursor =
+            olderCursorOffsetId && minLoadedTgId > 0
+              ? Math.min(olderCursorOffsetId, minLoadedTgId)
+              : olderCursorOffsetId || minLoadedTgId;
+
+          // 仅当目标距离当前已加载窗口较近（<= 120 条）时，尝试连续翻页最多 3 页以保持主时间线无缝连续
+          const isLikelyNearby = cursor > 0 && cursor - targetTgId <= 120;
+          if (isLikelyNearby && onLoadOlderMessages) {
+            for (let page = 0; page < 3; page += 1) {
+              if (
+                activeChatScopeKeyRef.current !== targetScopeKey ||
+                !pendingJumpTargetRef.current
+              ) {
+                return;
+              }
+              const prevCursor = cursor;
+              const res = await onLoadOlderMessages(chat.id, cursor);
+              if (!res.ok) break;
+              if (res.nextOffsetId) {
+                setOlderCursorOffsetId(res.nextOffsetId);
+                cursor = res.nextOffsetId;
+              }
+              if (res.nextOffsetId && res.nextOffsetId <= targetTgId) {
+                foundViaPagination = true;
+                break;
+              }
+              if (
+                !res.hasMore ||
+                !res.nextOffsetId ||
+                (prevCursor > 0 && res.nextOffsetId >= prevCursor)
+              ) {
+                break;
+              }
+            }
+          }
+
+          // 距离较远或连续翻页未命中的情况：直接按目标 telegramMessageId 锚点一次拉取上下文
+          if (
+            !foundViaPagination &&
+            activeChatScopeKeyRef.current === targetScopeKey &&
+            pendingJumpTargetRef.current
+          ) {
+            const aroundRes = await fetchTelegramCloudMessagesApi(chat.id, currentAccountId, {
+              limit: 45,
+              aroundId: targetTgId,
+            });
+            if (activeChatScopeKeyRef.current !== targetScopeKey) return;
+            if (aroundRes.ok && aroundRes.messages.length > 0) {
+              const anchorMatched =
+                aroundRes.messages.find(
+                  (m) => m.id === targetMsg.id || m.telegramMessageId === targetTgId
+                ) ||
+                aroundRes.messages.reduce((best, cur) => {
+                  const bestDiff = Math.abs((best.telegramMessageId ?? 0) - targetTgId);
+                  const curDiff = Math.abs((cur.telegramMessageId ?? 0) - targetTgId);
+                  return curDiff < bestDiff ? cur : best;
+                }, aroundRes.messages[0]);
+              pendingJumpTargetRef.current = {
+                scopeKey: targetScopeKey,
+                msgId: anchorMatched.id,
+                telegramMessageId: anchorMatched.telegramMessageId ?? targetTgId,
+                useJumpedContext: true,
+              };
+              setJumpedHistoryContext({
+                scopeKey: targetScopeKey,
+                anchorTelegramMessageId: targetTgId,
+                messages: aroundRes.messages,
+                hasMoreOlder: true,
+              });
+              return;
+            }
+            pendingJumpTargetRef.current = null;
+            suppressAutoScrollRef.current = false;
+            showSyncNotice('未能从云端定位到该历史消息（可能已被删除或暂不可访问）', 3000);
+          }
+        } finally {
+          setIsLoadingOlder(false);
+          if (
+            activeChatScopeKeyRef.current !== targetScopeKey &&
+            pendingJumpTargetRef.current?.scopeKey === targetScopeKey
+          ) {
+            pendingJumpTargetRef.current = null;
+            suppressAutoScrollRef.current = false;
+          }
+        }
+      })();
+    } else {
+      showSyncNotice('该消息暂未加载到当前窗口，可点击顶部“加载更早历史消息”后重试', 3000);
+    }
+  };
+
+  useEffect(() => {
+    const pending = pendingJumpTargetRef.current;
+    const scopeKey = `${currentAccountId || 'default'}::${chat?.id || ''}`;
+    if (pending && pending.scopeKey === scopeKey) {
+      const sourceList =
+        pending.useJumpedContext &&
+        jumpedHistoryContext &&
+        jumpedHistoryContext.scopeKey === scopeKey
+          ? jumpedHistoryContext.messages
+          : messages;
+      const matchedIdx = sourceList.findIndex(
+        (m) =>
+          m.id === pending.msgId ||
+          (typeof pending.telegramMessageId === 'number' &&
+            m.telegramMessageId === pending.telegramMessageId)
+      );
+      const matched = matchedIdx >= 0 ? sourceList[matchedIdx] : undefined;
+      if (matched) {
+        if (!pending.useJumpedContext) {
+          focusWindowAroundIndex(matchedIdx, sourceList.length);
+        }
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            const targetEl = scrollViewportRef.current?.querySelector(
+              `[data-msg-id="${CSS.escape(matched.id)}"]`
+            ) as HTMLElement | null;
+            if (targetEl) {
+              if (!pendingJumpTargetRef.current || pendingJumpTargetRef.current.scopeKey !== scopeKey) {
+                return;
+              }
+              pendingJumpTargetRef.current = null;
+              isNearBottomRef.current = false;
+              targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+              setShowScrollToBottom(true);
+              setHighlightedMsgId(matched.id);
+              setTimeout(
+                () => setHighlightedMsgId((cur) => (cur === matched.id ? null : cur)),
+                2000
+              );
+              setTimeout(() => {
+                suppressAutoScrollRef.current = false;
+              }, 450);
+            }
+          });
         });
       }
     }
@@ -3674,17 +3893,49 @@ const ChatAreaActive: React.FC<ChatAreaProps & { chat: Chat }> = ({
       return;
     }
 
+    if (tailAppended && lastMsg?.sender === 'me') {
+      if (jumpedHistoryContext && jumpedHistoryContext.scopeKey === scopeKey) {
+        pendingExitJumpedScrollRef.current = 'auto';
+        setJumpedHistoryContext(null);
+      }
+      scrollToBottom('auto');
+      return;
+    }
+
     if (suppressAutoScrollRef.current) return;
 
     if (tailAppended) {
-      if (lastMsg?.sender === 'me' || (isNearBottomRef.current && msgWindowState.tailHidden === 0)) {
+      if (!isViewingJumpedHistoryRef.current && isNearBottomRef.current && msgWindowState.tailHidden === 0) {
         scrollToBottom('auto');
       } else {
         setShowScrollToBottom(true);
         setUnreadWhileScrolledCount((c) => c + Math.max(1, messages.length - prevCount));
       }
     }
-  }, [chat?.id, currentAccountId, messages, msgWindowState, scrollToBottom, focusWindowAroundIndex]);
+  }, [
+    chat?.id,
+    currentAccountId,
+    messages,
+    jumpedHistoryContext,
+    msgWindowState,
+    scrollToBottom,
+    focusWindowAroundIndex,
+  ]);
+
+  useLayoutEffect(() => {
+    if (isViewingJumpedHistory || !pendingExitJumpedScrollRef.current) return;
+    const behavior = pendingExitJumpedScrollRef.current;
+    pendingExitJumpedScrollRef.current = null;
+    const viewport = scrollViewportRef.current;
+    if (!viewport) return;
+    if (behavior === 'smooth') {
+      requestAnimationFrame(() => {
+        viewport.scrollTo({ top: viewport.scrollHeight, behavior: 'smooth' });
+      });
+    } else {
+      viewport.scrollTop = viewport.scrollHeight;
+    }
+  }, [isViewingJumpedHistory]);
 
   // Keep viewport anchored at bottom when window or media content resizes while user is near bottom
   useEffect(() => {
@@ -3692,7 +3943,7 @@ const ChatAreaActive: React.FC<ChatAreaProps & { chat: Chat }> = ({
     if (!viewport || typeof ResizeObserver === 'undefined') return;
     const contentEl = messagesContentRef.current;
     const observer = new ResizeObserver(() => {
-      if (suppressAutoScrollRef.current || !isNearBottomRef.current) return;
+      if (suppressAutoScrollRef.current || !isNearBottomRef.current || isViewingJumpedHistoryRef.current) return;
       viewport.scrollTop = viewport.scrollHeight;
     });
     observer.observe(viewport);
@@ -3721,6 +3972,7 @@ const ChatAreaActive: React.FC<ChatAreaProps & { chat: Chat }> = ({
     setEditingMessage(null);
     setTranslateOnEdit(false);
     setOlderCursorOffsetId(null);
+    setJumpedHistoryContext(null);
     pendingJumpTargetRef.current = null;
     pendingOlderAnchorRef.current = null;
     suppressAutoScrollRef.current = false;
@@ -5109,6 +5361,14 @@ const ChatAreaActive: React.FC<ChatAreaProps & { chat: Chat }> = ({
           };
         });
     }
+    if (
+      jumpedHistoryContext &&
+      jumpedHistoryContext.scopeKey === `${currentAccountId || 'default'}::${chat?.id || ''}`
+    ) {
+      return jumpedHistoryContext.messages.filter(
+        (m) => !isMessageDeleted(m.id, currentAccountId, chat?.id)
+      );
+    }
     if (chatSearchQuery.trim()) {
       const q = chatSearchQuery.toLowerCase();
       return messages.filter((m) => {
@@ -5124,7 +5384,15 @@ const ChatAreaActive: React.FC<ChatAreaProps & { chat: Chat }> = ({
       });
     }
     return messages;
-  }, [cloudSearchResults, currentAccountId, chat?.id, messages, chatSearchQuery, uncontrolledMsgPatches]);
+  }, [
+    cloudSearchResults,
+    jumpedHistoryContext,
+    currentAccountId,
+    chat?.id,
+    messages,
+    chatSearchQuery,
+    uncontrolledMsgPatches,
+  ]);
 
   const displayedMessages = useMemo(() => {
     if (Object.keys(uncontrolledMsgPatches).length === 0) {
@@ -5134,7 +5402,7 @@ const ChatAreaActive: React.FC<ChatAreaProps & { chat: Chat }> = ({
       uncontrolledMsgPatches[m.id] ? { ...m, ...uncontrolledMsgPatches[m.id] } : m
     );
   }, [baseDisplayedMessages, uncontrolledMsgPatches]);
-  const isWindowingActive = cloudSearchResults === null && !chatSearchQuery.trim();
+  const isWindowingActive = cloudSearchResults === null && !chatSearchQuery.trim() && !isViewingJumpedHistory;
   const safeTailHidden = isWindowingActive
     ? Math.min(msgWindowState.tailHidden, Math.max(0, displayedMessages.length - 50))
     : 0;
@@ -6115,7 +6383,7 @@ const ChatAreaActive: React.FC<ChatAreaProps & { chat: Chat }> = ({
               const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
               const nearBottom = distFromBottom <= 72;
               isNearBottomRef.current = nearBottom;
-              if (nearBottom && hiddenNewerCount === 0) {
+              if (nearBottom && hiddenNewerCount === 0 && !isViewingJumpedHistory) {
                 setShowScrollToBottom((prev) => (prev ? false : prev));
                 setUnreadWhileScrolledCount((prev) => (prev !== 0 ? 0 : prev));
                 setMsgWindowState((prev) =>
@@ -6134,6 +6402,7 @@ const ChatAreaActive: React.FC<ChatAreaProps & { chat: Chat }> = ({
                 el.scrollTop <= 80 &&
                 hiddenLoadedCount > 0 &&
                 cloudSearchResults === null &&
+                !isViewingJumpedHistory &&
                 !pendingWindowAnchorRef.current
               ) {
                 expandLocalMessageWindow(WINDOW_STEP);
@@ -6144,6 +6413,7 @@ const ChatAreaActive: React.FC<ChatAreaProps & { chat: Chat }> = ({
                 currentAccountId !== 'acc_telegram_bot' &&
                 hasMoreHistory &&
                 cloudSearchResults === null &&
+                !isViewingJumpedHistory &&
                 !isLoadingOlder &&
                 Date.now() >= loadOlderCooldownUntilRef.current &&
                 onLoadOlderMessages
@@ -6154,8 +6424,37 @@ const ChatAreaActive: React.FC<ChatAreaProps & { chat: Chat }> = ({
           }}
           className="flex-1 min-h-0 min-w-0 overflow-y-auto overflow-x-hidden px-3.5 py-2.5 space-y-1.5 tg-chat-pattern select-text"
         >
+          {/* Jumped Historical Context Banner */}
+          {isViewingJumpedHistory && jumpedHistoryContext && (
+            <div className="sticky top-0 z-10 flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-white/95 dark:bg-[#0e1726]/95 aurora:bg-[#101c23]/95 linen:bg-[#f6efe2]/95 border border-[#e2e8f0] dark:border-[#1e3148] aurora:border-[#203742] linen:border-[#cbbba2] shadow-xs text-[11px] backdrop-blur-sm">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="text-[#64748b] dark:text-[#7b93ad] aurora:text-[#7e9aa5] linen:text-[#6e5c4a] truncate">
+                  正在查看历史消息上下文（共 {jumpedHistoryContext.messages.length} 条）
+                </span>
+                {jumpedHistoryContext.hasMoreOlder && (
+                  <button
+                    type="button"
+                    disabled={Boolean(jumpedHistoryContext.isLoadingOlder)}
+                    onClick={() => void handleLoadAnchorOlderClick()}
+                    className="px-2 py-0.5 rounded-full bg-[#f1f5f9] dark:bg-[#152438] aurora:bg-[#152934] linen:bg-[#e9decb] hover:bg-[#e8f3ff] text-[#2481cc] dark:text-[#2ba0ff] aurora:text-[#5eead4] linen:text-[#8c522d] font-medium inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 shrink-0"
+                  >
+                    <History className={`w-3 h-3 ${jumpedHistoryContext.isLoadingOlder ? 'animate-spin' : ''}`} />
+                    <span>{jumpedHistoryContext.isLoadingOlder ? '加载中...' : '加载更早'}</span>
+                  </button>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => scrollToBottom('smooth')}
+                className="px-2.5 py-0.5 rounded-full bg-[#2481cc] dark:bg-[#2ba0ff] aurora:bg-[#0d9488] linen:bg-[#a86a43] text-white font-medium hover:opacity-90 cursor-pointer shrink-0"
+              >
+                返回最新消息
+              </button>
+            </div>
+          )}
+
           {/* Load Older Cloud History Button */}
-          {chat.id.startsWith('tg_') && currentAccountId !== 'acc_telegram_bot' && hasMoreHistory && cloudSearchResults === null && onLoadOlderMessages && (
+          {chat.id.startsWith('tg_') && currentAccountId !== 'acc_telegram_bot' && hasMoreHistory && cloudSearchResults === null && !isViewingJumpedHistory && onLoadOlderMessages && (
             <div className="flex items-center justify-center my-1">
               <button
                 type="button"
@@ -6184,6 +6483,17 @@ const ChatAreaActive: React.FC<ChatAreaProps & { chat: Chat }> = ({
           <div ref={messagesContentRef} className="space-y-1.5">
             {renderedMessageNodes}
           </div>
+          {isViewingJumpedHistory && (
+            <div className="flex items-center justify-center my-2">
+              <button
+                type="button"
+                onClick={() => scrollToBottom('smooth')}
+                className="px-3.5 py-1 rounded-full bg-[#2481cc] dark:bg-[#2ba0ff] aurora:bg-[#0d9488] linen:bg-[#a86a43] text-white text-[11px] font-medium shadow-xs hover:opacity-90 cursor-pointer transition-opacity"
+              >
+                返回最新消息底部
+              </button>
+            </div>
+          )}
           {hiddenNewerCount > 0 && (
             <div className="flex items-center justify-center my-1.5">
               <button
@@ -6199,12 +6509,12 @@ const ChatAreaActive: React.FC<ChatAreaProps & { chat: Chat }> = ({
         </div>
 
         {/* Floating Scroll-to-Bottom Button */}
-        {showScrollToBottom && (
+        {(showScrollToBottom || isViewingJumpedHistory) && (
           <button
             type="button"
             onClick={() => scrollToBottom('smooth')}
-            aria-label="回到底部"
-            title="回到底部"
+            aria-label={isViewingJumpedHistory ? '返回最新消息' : '回到底部'}
+            title={isViewingJumpedHistory ? '返回最新消息' : '回到底部'}
             className="absolute bottom-4 right-5 z-20 w-10 h-10 rounded-full bg-white/95 dark:bg-[#0e1726]/95 aurora:bg-[#101c23]/95 linen:bg-[#faf5ec]/95 border border-[#e2e8f0] dark:border-[#1e3148] aurora:border-[#203742] linen:border-[#cbbba2] text-[#2481cc] dark:text-[#2ba0ff] aurora:text-[#5eead4] linen:text-[#8c522d] shadow-lg hover:scale-105 active:scale-95 transition-transform flex items-center justify-center cursor-pointer animate-in fade-in zoom-in-95 duration-150"
           >
             <ChevronDown className="w-5 h-5" />

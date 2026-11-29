@@ -1220,6 +1220,7 @@ export default function App() {
   const [bannerVisibleByAccount, setBannerVisibleByAccount] = useState<Record<string, boolean>>({});
   const transientDisconnectSinceRef = useRef<Record<string, number>>({});
   const graceSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const statusTransientRetryCountRef = useRef<number>(0);
   const isMountedRef = useRef(true);
   const isMemberAuthenticatedRef = useRef(isMemberAuthenticated);
   isMemberAuthenticatedRef.current = isMemberAuthenticated;
@@ -2060,6 +2061,21 @@ export default function App() {
     if (!isMountedRef.current || !isMemberAuthenticatedRef.current) {
       return;
     }
+    if (!statusRes.ok && (!activeAccs || activeAccs.length === 0)) {
+      if (accountsRef.current.some((a) => resolveTelegramAccountIdentity({ id: a.id, phone: a.phone }).isPersonalTelegram)) {
+        if (!graceSyncTimerRef.current && statusTransientRetryCountRef.current < 2) {
+          statusTransientRetryCountRef.current += 1;
+          graceSyncTimerRef.current = setTimeout(() => {
+            graceSyncTimerRef.current = null;
+            if (isMountedRef.current && isMemberAuthenticatedRef.current) {
+              void syncTelegramAccountStatus().catch(() => {});
+            }
+          }, 3000);
+        }
+        return;
+      }
+    }
+    statusTransientRetryCountRef.current = 0;
     const serverMetaMap = accountMetaRes?.ok && accountMetaRes.meta ? accountMetaRes.meta : null;
     if (accountMetaRes?.ok) {
       accountMetaHydratedRef.current = true;
@@ -2806,11 +2822,47 @@ export default function App() {
       void runSync();
     }, 15000);
     let lastResumeSyncAt = 0;
-    const handleVisibilityOrOnlineSync = () => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    let hiddenSinceAt: number | null =
+      typeof document !== 'undefined' && document.visibilityState === 'hidden' ? Date.now() : null;
+    let lastAutoWakeReconnectAt = 0;
+    const handleVisibilityOrOnlineSync = (event?: Event) => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        if (hiddenSinceAt === null) hiddenSinceAt = Date.now();
+        return;
+      }
+      const isOnlineEvent = event?.type === 'online';
       const nowMs = Date.now();
-      if (nowMs - lastResumeSyncAt < 5000) return;
+      const hiddenDurationMs = hiddenSinceAt !== null ? Math.max(0, nowMs - hiddenSinceAt) : 0;
+      hiddenSinceAt = null;
+      if (!isOnlineEvent && nowMs - lastResumeSyncAt < 5000) return;
       lastResumeSyncAt = nowMs;
+      const hasNonOnlinePersonalAcc = accountsRef.current.some((a) => {
+        const idMeta = resolveTelegramAccountIdentity({ id: a.id, phone: a.phone });
+        return idMeta.isPersonalTelegram && a.status !== 'online' && a.status !== 'expired';
+      });
+      const wakeCooldownMs = isOnlineEvent ? 2000 : 15_000;
+      if (
+        (hiddenDurationMs >= 5 * 60_000 || hasNonOnlinePersonalAcc) &&
+        nowMs - lastAutoWakeReconnectAt >= wakeCooldownMs &&
+        !startupReconnectInFlightRef.current
+      ) {
+        lastAutoWakeReconnectAt = nowMs;
+        void reconnectTelegramSessionsApi(false, false)
+          .then((res) => {
+            if (!res?.ok) {
+              lastAutoWakeReconnectAt = 0;
+            }
+          })
+          .catch(() => {
+            lastAutoWakeReconnectAt = 0;
+          })
+          .finally(() => {
+            if (isMounted && isMemberAuthenticatedRef.current) {
+              void runSync();
+            }
+          });
+        return;
+      }
       void runSync();
     };
     window.addEventListener('online', handleVisibilityOrOnlineSync);

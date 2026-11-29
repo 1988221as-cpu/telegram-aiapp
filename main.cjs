@@ -2095,18 +2095,26 @@ app.whenReady().then(() => {
   });
   if (powerMonitor && typeof powerMonitor.on === 'function') {
     let lastResumeNotifyAt = 0;
-    powerMonitor.on('resume', async () => {
+    let wakeRetryTimers = [];
+    const clearWakeRetryTimers = () => {
+      for (const t of wakeRetryTimers) {
+        clearTimeout(t);
+      }
+      wakeRetryTimers = [];
+    };
+    const sendSystemResumeToBackend = async (source, forceProxySync = false) => {
       if (isQuitting) return;
-      const now = Date.now();
-      if (now - lastResumeNotifyAt < 3000) return;
-      lastResumeNotifyAt = now;
+      if (forceProxySync) {
+        await syncSystemProxyToBackendIfChanged({ force: true }).catch(() => {});
+      }
       const autoSystemProxy = await resolveSystemProxyForBackend();
       if (autoSystemProxy) process.env.HS_AUTO_SYSTEM_PROXY = autoSystemProxy;
       else delete process.env.HS_AUTO_SYSTEM_PROXY;
+      lastSyncedAutoProxyValue = autoSystemProxy || '';
       const portToNotify = Number.isInteger(currentPort) && currentPort > 0 ? currentPort : FIXED_APP_PORT;
       try {
         const payload = JSON.stringify({
-          source: 'electron_power_resume',
+          source,
           autoSystemProxy: autoSystemProxy || '',
         });
         const req = http.request(
@@ -2127,7 +2135,24 @@ app.whenReady().then(() => {
         req.write(payload);
         req.end();
       } catch {}
-    });
+    };
+    const scheduleWakeRecovery = (baseSource) => {
+      if (isQuitting) return;
+      const now = Date.now();
+      if (now - lastResumeNotifyAt < 3000) return;
+      lastResumeNotifyAt = now;
+      clearWakeRetryTimers();
+      void sendSystemResumeToBackend(baseSource, true);
+      for (const delayMs of [3000, 8000]) {
+        const timer = setTimeout(() => {
+          void sendSystemResumeToBackend(`${baseSource}_retry`, true);
+        }, delayMs);
+        if (typeof timer.unref === 'function') timer.unref();
+        wakeRetryTimers.push(timer);
+      }
+    };
+    powerMonitor.on('resume', () => scheduleWakeRecovery('electron_power_resume'));
+    powerMonitor.on('unlock-screen', () => scheduleWakeRecovery('electron_unlock_screen'));
   }
   const proxySyncTimer = setInterval(() => {
     if (isQuitting) return;

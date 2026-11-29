@@ -4586,7 +4586,7 @@ export function purgeAllLocalChatData(): void {
 export async function fetchTelegramCloudMessagesApi(
   chatId: string,
   accountId?: string,
-  options?: { limit?: number; offsetId?: number; search?: string }
+  options?: { limit?: number; offsetId?: number; aroundId?: number; search?: string }
 ): Promise<{
   ok: boolean;
   messages: Message[];
@@ -4602,6 +4602,9 @@ export async function fetchTelegramCloudMessagesApi(
     query.set('limit', String(options?.limit || 40));
     if (options?.offsetId && options.offsetId > 0) {
       query.set('offsetId', String(options.offsetId));
+    }
+    if (options?.aroundId && options.aroundId > 0) {
+      query.set('aroundId', String(options.aroundId));
     }
     if (options?.search && options.search.trim()) {
       query.set('search', options.search.trim());
