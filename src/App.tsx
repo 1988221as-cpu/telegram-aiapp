@@ -2655,6 +2655,7 @@ export default function App() {
     const onlineAccs = accounts.filter((a) => a.status === 'online' && a.id.startsWith('acc_tg_'));
     if (onlineAccs.length === 0) return;
 
+    const initialDelayMs = startupReconnectInFlightRef.current || onlineAccs.length > 1 ? 2500 : 500;
     const timer = window.setTimeout(() => {
       if (!isMountedRef.current || !isMemberAuthenticatedRef.current) return;
       enqueueBrowserAvatarPreload(
@@ -2668,7 +2669,7 @@ export default function App() {
         .map((c) => c.avatarUrl);
       enqueueBrowserAvatarPreload(activeChatsUrls);
 
-      if (bgPrewarmRunningRef.current) return;
+      if (bgPrewarmRunningRef.current || startupReconnectInFlightRef.current) return;
       const BG_PREWARM_COOLDOWN_MS = 10 * 60 * 1000;
       const nowTs = Date.now();
       const candidates = onlineAccs
@@ -2704,13 +2705,13 @@ export default function App() {
               mergeCloudDialogsForAccount(accId, res.dialogs, { isCached: Boolean(res.cached) });
               enqueueBrowserAvatarPreload(res.dialogs.slice(0, 150).map((d: any) => d?.avatarUrl));
             }
-            await new Promise((r) => setTimeout(r, 250));
+            await new Promise((r) => setTimeout(r, 1200));
           }
         } catch {} finally {
           bgPrewarmRunningRef.current = false;
         }
       })();
-    }, 500);
+    }, initialDelayMs);
 
     return () => window.clearTimeout(timer);
   }, [accounts, isMemberAuthenticated, isHydrated]);
@@ -2760,6 +2761,17 @@ export default function App() {
         scopedAccountId,
         scopedAccountId ? { userId: identity.userId, phone: identity.phone } : undefined
       );
+      const hasOtherOfflineTelegram = accountsRef.current.some(
+        (a) =>
+          a.id !== curId &&
+          a.id.startsWith('acc_tg_') &&
+          (a.status === 'offline' || a.status === 'away')
+      );
+      if (scopedAccountId && hasOtherOfflineTelegram) {
+        void reconnectTelegramSessionsApi(false, false)
+          .then(() => syncTelegramAccountStatus().catch(() => {}))
+          .catch(() => {});
+      }
       await syncTelegramAccountStatus().catch(() => {});
       if (!res.ok) {
         showCloudError(res.error || '重连 Telegram 会话失败');

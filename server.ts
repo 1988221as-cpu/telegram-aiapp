@@ -25190,6 +25190,25 @@ export async function probeTelegramTransportEndpoint(options: {
   }
 }
 
+async function verifyTelegramClientAuthorization(
+  client: TelegramClient
+): Promise<{ authorized: boolean; confirmedExpired: boolean; err?: any }> {
+  const anyClient = client as any;
+  if (typeof anyClient?.invoke === 'function') {
+    try {
+      await anyClient.invoke(new Api.updates.GetState());
+      return { authorized: true, confirmedExpired: false };
+    } catch (err: any) {
+      if (isTelegramSessionExpiredError(err)) {
+        return { authorized: false, confirmedExpired: true, err };
+      }
+      throw err;
+    }
+  }
+  const ok = await client.isUserAuthorized();
+  return { authorized: Boolean(ok), confirmedExpired: false };
+}
+
 export async function markTelegramSessionExpired(opts: {
   accountId?: string;
   userId?: string;
@@ -39510,7 +39529,6 @@ export async function restoreTelegramUserSessionsOnStartup(
     const attachFn = options?.deps?.attachListener || attachTelegramClientMessageListener;
     const resolveCredsFn = options?.deps?.resolveCredentials || resolveTelegramApiCredentials;
     const getProxyFn = options?.deps?.getProxyConfig || getConfiguredTelegramProxy;
-    const connectTimeoutMs = options?.deps?.connectTimeoutMs ?? 15000;
     const authTimeoutMs = options?.deps?.authTimeoutMs ?? 10000;
     const reason = options?.reason || 'startup';
 
@@ -39599,14 +39617,36 @@ export async function restoreTelegramUserSessionsOnStartup(
         return 0;
       }
 
+      const connectTimeoutMs =
+        options?.deps?.connectTimeoutMs ?? (filteredRows.length > 3 ? 22000 : 15000);
       const useApiId = creds.apiId;
       const useApiHash = creds.apiHash;
       const telegramProxy = getProxyFn();
       const proxyFingerprint = getTelegramProxyFingerprint(telegramProxy);
       let restoredCount = 0;
       let lastFailureMsg: string | null = null;
+      let sharedProxyProbePromise: Promise<void> | null = null;
+      const ensureBatchProxyProbe = (signal?: AbortSignal): Promise<void> => {
+        if (!telegramProxy) return Promise.resolve();
+        if (filteredRows.length <= 1) {
+          return probeFn({
+            proxy: telegramProxy,
+            connectTimeoutMs: Math.min(5000, connectTimeoutMs),
+            handshakeTimeoutMs: Math.min(7000, connectTimeoutMs),
+            signal,
+          });
+        }
+        if (!sharedProxyProbePromise) {
+          sharedProxyProbePromise = probeFn({
+            proxy: telegramProxy,
+            connectTimeoutMs: Math.min(5000, connectTimeoutMs),
+            handshakeTimeoutMs: Math.min(7000, connectTimeoutMs),
+          });
+        }
+        return sharedProxyProbePromise;
+      };
 
-      const restoreSingleRow = async (row: any): Promise<boolean> => {
+      const restoreSingleRow = async (row: any, rowIndex = 0): Promise<boolean> => {
         const rawDbPhone = String(row.phone || '').trim();
         const cleanPhone = rawDbPhone ? normalizePhoneNumber(rawDbPhone) || rawDbPhone : '';
         const uidStr = row.user_id ? String(row.user_id).trim() : '';
@@ -39744,12 +39784,7 @@ export async function restoreTelegramUserSessionsOnStartup(
               // 1c. Existing client is idle/disconnected with matching proxy -> try in-place reconnect FIRST
               try {
                 if (telegramProxy) {
-                  await probeFn({
-                    proxy: telegramProxy,
-                    connectTimeoutMs: Math.min(5000, connectTimeoutMs),
-                    handshakeTimeoutMs: Math.min(7000, connectTimeoutMs),
-                    signal: restoreAbortController.signal,
-                  });
+                  await ensureBatchProxyProbe(restoreAbortController.signal);
                 }
                 if (runtime.generationId !== myGeneration) return false;
                 const inPlaceConnectRes = await withTelegramTimeout(
@@ -39774,8 +39809,8 @@ export async function restoreTelegramUserSessionsOnStartup(
                       : '连接 Telegram 服务器失败或超时，请检查本地网络或启用代理后重试'
                   );
                 }
-                const inPlaceAuth = await withTelegramTimeout(
-                  existingConn.client.isUserAuthorized(),
+                const inPlaceAuthRes = await withTelegramTimeout(
+                  verifyTelegramClientAuthorization(existingConn.client),
                   authTimeoutMs,
                   '校验现有 Telegram 会话超时',
                   {
@@ -39789,7 +39824,10 @@ export async function restoreTelegramUserSessionsOnStartup(
                   }
                 );
                 if (runtime.generationId !== myGeneration) return false;
-                if (inPlaceAuth) {
+                if (inPlaceAuthRes.confirmedExpired) {
+                  throw inPlaceAuthRes.err || new Error('AUTH_KEY_UNREGISTERED');
+                }
+                if (inPlaceAuthRes.authorized) {
                   (existingConn.client as any)._tgProGenerationId = myGeneration;
                   existingConn.connectedAt = nowFn();
                   existingConn.proxyFingerprint = proxyFingerprint;
@@ -39832,12 +39870,7 @@ export async function restoreTelegramUserSessionsOnStartup(
 
             // Step 2: Build & authenticate candidateClient WITHOUT deleting existing connected client prematurely
             if (telegramProxy) {
-              await probeFn({
-                proxy: telegramProxy,
-                connectTimeoutMs: Math.min(5000, connectTimeoutMs),
-                handshakeTimeoutMs: Math.min(7000, connectTimeoutMs),
-                signal: restoreAbortController.signal,
-              });
+              await ensureBatchProxyProbe(restoreAbortController.signal);
             }
 
             if (runtime.generationId !== myGeneration) return false;
@@ -39867,61 +39900,105 @@ export async function restoreTelegramUserSessionsOnStartup(
             const effectiveTransport = options?.deps?.getProxyConfig
               ? await resolveEffectiveTelegramTransport(telegramProxy)
               : await resolveEffectiveTelegramTransport();
-            candidateClient = options?.deps?.createClient
-              ? options.deps.createClient(decryptedSession, useApiId, useApiHash, telegramProxy)
-              : new TelegramClient(new StringSession(decryptedSession), useApiId, useApiHash, {
-                  ...TELEGRAM_CLIENT_RETRY_OPTIONS,
-                  useWSS: false,
-                  connection: ConnectionTCPObfuscated443,
-                  autoReconnect: true,
-                  ...TELEGRAM_DESKTOP_CLIENT_PARAMS,
-                  ...(effectiveTransport.mode === 'socks'
-                    ? { proxy: effectiveTransport.proxy }
-                    : effectiveTransport.mode === 'http'
-                      ? { networkSocket: createHttpConnectNetworkSocketClass(effectiveTransport.httpProxy) as any }
-                      : {}),
-                });
-            (candidateClient as any)._tgProGenerationId = myGeneration;
+            const transportCandidates: ResolvedEffectiveTelegramTransport[] =
+              !options?.deps?.createClient && effectiveTransport.source === 'auto_system'
+                ? [effectiveTransport, { mode: 'direct', source: 'direct' }]
+                : [effectiveTransport];
 
-            configureTelegramClientErrorGuard(candidateClient, cleanPhone, {
-              userId: uidStr || undefined,
-              phone: cleanPhone,
-              accountId: uidStr ? `acc_tg_${uidStr}` : undefined,
-            });
-            attachTelegramConnectionStateTracker(candidateClient, {
-              userId: uidStr || undefined,
-              phone: cleanPhone,
-              accountId: uidStr ? `acc_tg_${uidStr}` : undefined,
-            });
+            let candidateConnectRes: any = false;
+            let lastConnectAttemptErr: any = null;
+            for (let tIdx = 0; tIdx < transportCandidates.length; tIdx++) {
+              const transport = transportCandidates[tIdx];
+              const hasFallbackTransport = tIdx < transportCandidates.length - 1;
+              const attemptTimeoutMs = hasFallbackTransport
+                ? Math.min(connectTimeoutMs, 8000)
+                : connectTimeoutMs;
 
-            const candidateConnectRes = await withTelegramTimeout(
-              candidateClient.connect(),
-              connectTimeoutMs,
-              runtime.lastConnectedAt === null
-                ? '初次连接 Telegram 服务器超时'
-                : '运行期重连 Telegram 服务器超时',
-              {
-                signal: restoreAbortController.signal,
-                onTimeout: () => {
-                  void disposeCandidate();
-                },
+              candidateDisposePromise = null;
+              candidateClient = options?.deps?.createClient
+                ? options.deps.createClient(decryptedSession, useApiId, useApiHash, telegramProxy)
+                : new TelegramClient(new StringSession(decryptedSession), useApiId, useApiHash, {
+                    ...TELEGRAM_CLIENT_RETRY_OPTIONS,
+                    useWSS: false,
+                    connection: ConnectionTCPObfuscated443,
+                    autoReconnect: true,
+                    ...TELEGRAM_DESKTOP_CLIENT_PARAMS,
+                    ...(transport.mode === 'socks'
+                      ? { proxy: transport.proxy }
+                      : transport.mode === 'http'
+                        ? { networkSocket: createHttpConnectNetworkSocketClass(transport.httpProxy) as any }
+                        : {}),
+                  });
+              (candidateClient as any)._tgProGenerationId = myGeneration;
+
+              configureTelegramClientErrorGuard(candidateClient, cleanPhone, {
+                userId: uidStr || undefined,
+                phone: cleanPhone,
+                accountId: uidStr ? `acc_tg_${uidStr}` : undefined,
+              });
+              attachTelegramConnectionStateTracker(candidateClient, {
+                userId: uidStr || undefined,
+                phone: cleanPhone,
+                accountId: uidStr ? `acc_tg_${uidStr}` : undefined,
+              });
+
+              try {
+                candidateConnectRes = await withTelegramTimeout(
+                  candidateClient.connect(),
+                  attemptTimeoutMs,
+                  runtime.lastConnectedAt === null
+                    ? '初次连接 Telegram 服务器超时'
+                    : '运行期重连 Telegram 服务器超时',
+                  {
+                    signal: restoreAbortController.signal,
+                    onTimeout: () => {
+                      void disposeCandidate();
+                    },
+                  }
+                );
+                if (candidateConnectRes !== false && candidateClient?.connected) {
+                  lastConnectAttemptErr = null;
+                  break;
+                }
+                lastConnectAttemptErr = new TelegramNetworkError(
+                  'telegram_unreachable',
+                  telegramProxy
+                    ? '代理节点已连通，但无法连接到 Telegram 服务器，请尝试切换代理节点'
+                    : '无法连接到 Telegram 服务器，请检查本地网络或代理设置后重试'
+                );
+              } catch (attemptErr: any) {
+                lastConnectAttemptErr = attemptErr;
+                if (
+                  isTelegramSessionExpiredError(attemptErr) ||
+                  extractFloodWaitSeconds(attemptErr) !== null ||
+                  restoreAbortController.signal.aborted ||
+                  runtime.generationId !== myGeneration ||
+                  !hasFallbackTransport
+                ) {
+                  throw attemptErr;
+                }
               }
-            );
-            if (runtime.generationId !== myGeneration || candidateDisposePromise !== null) {
+
+              await disposeCandidate();
+              if (runtime.generationId !== myGeneration || restoreAbortController.signal.aborted) {
+                return false;
+              }
+              if (hasFallbackTransport) {
+                console.warn(
+                  `[Telegram User Auth Recovery] System proxy transport (${transport.mode}) failed for ${cleanPhone}, falling back to direct.`
+                );
+              }
+            }
+            if (lastConnectAttemptErr) {
+              throw lastConnectAttemptErr;
+            }
+            if (runtime.generationId !== myGeneration || candidateDisposePromise !== null || !candidateClient) {
               await disposeCandidate();
               return false;
             }
-            if (candidateConnectRes === false || !candidateClient?.connected) {
-              throw new TelegramNetworkError(
-                'telegram_unreachable',
-                telegramProxy
-                  ? '代理节点已连通，但无法连接到 Telegram 服务器，请尝试切换代理节点'
-                  : '无法连接到 Telegram 服务器，请检查本地网络或代理设置后重试'
-              );
-            }
 
-            const isAuth = await withTelegramTimeout(
-              candidateClient.isUserAuthorized(),
+            const authCheck = await withTelegramTimeout(
+              verifyTelegramClientAuthorization(candidateClient),
               authTimeoutMs,
               '校验 Telegram 会话授权超时',
               {
@@ -39938,14 +40015,21 @@ export async function restoreTelegramUserSessionsOnStartup(
               return false;
             }
 
-            if (!isAuth) {
+            if (!authCheck.authorized) {
               await disposeCandidate();
+              if (!authCheck.confirmedExpired) {
+                throw authCheck.err ||
+                  new TelegramNetworkError(
+                    'telegram_unreachable',
+                    '校验 Telegram 会话状态未完成，已保留本地会话待自动重连'
+                  );
+              }
               runtime.isAuthorized = false;
               await markTelegramSessionExpired({
                 accountId: uidStr ? `acc_tg_${uidStr}` : cleanPhone,
                 userId: uidStr || undefined,
                 phone: cleanPhone,
-                reason: '恢复会话时检测到 Telegram 授权已失效，请重新登录',
+                reason: formatTelegramError(authCheck.err) || '恢复会话时检测到 Telegram 授权已失效，请重新登录',
               });
               lastFailureMsg = `账号 ${cleanPhone} 会话已失效，请重新登录`;
               return false;
@@ -40046,15 +40130,32 @@ export async function restoreTelegramUserSessionsOnStartup(
               });
             }
 
-            if (uidStr && process.env.NODE_ENV !== 'test') {
-              void fetchTelegramAvatarWithLimiting({
-                cacheAccountScope: `acc_tg_${uidStr}`,
-                cleanId: uidStr,
-                candidates: [userObj],
-              }).catch(() => {});
-            }
-            if (userObj.dialogs.length === 0) {
-              getOrFetchConnectedAccountDialogs(userObj, { limit: 150 }).catch(() => {});
+            const triggerWarmup = () => {
+              if (
+                !isTelegramClientGenerationCurrent(userObj.client, {
+                  userId: uidStr || undefined,
+                  phone: cleanPhone,
+                  accountId,
+                })
+              ) {
+                return;
+              }
+              if (uidStr && process.env.NODE_ENV !== 'test') {
+                void fetchTelegramAvatarWithLimiting({
+                  cacheAccountScope: `acc_tg_${uidStr}`,
+                  cleanId: uidStr,
+                  candidates: [userObj],
+                }).catch(() => {});
+              }
+              if (userObj.dialogs.length === 0) {
+                getOrFetchConnectedAccountDialogs(userObj, { limit: 150 }).catch(() => {});
+              }
+            };
+            if (filteredRows.length > 1 && process.env.NODE_ENV !== 'test') {
+              const staggerMs = Math.min((rowIndex + 1) * 1500, 12000);
+              setTimeout(triggerWarmup, staggerMs).unref?.();
+            } else {
+              triggerWarmup();
             }
             restoredCount++;
             return true;
@@ -40146,7 +40247,7 @@ export async function restoreTelegramUserSessionsOnStartup(
       const CONCURRENCY = 3;
       for (let i = 0; i < filteredRows.length; i += CONCURRENCY) {
         const batch = filteredRows.slice(i, i + CONCURRENCY);
-        await Promise.allSettled(batch.map((r) => restoreSingleRow(r)));
+        await Promise.allSettled(batch.map((r, offset) => restoreSingleRow(r, i + offset)));
       }
 
       telegramSessionRestoreState.restoredCount = restoredCount;
